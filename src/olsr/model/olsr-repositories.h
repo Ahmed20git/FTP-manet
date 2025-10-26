@@ -109,6 +109,14 @@ struct LinkTuple
     Time asymTime;
     /// Time at which this tuple expires and must be removed.
     Time time;
+      // existing fields...
+  // --- QoS-OLSR 2.0 additions ---
+    std::deque<Time> helloRxTimestamps; // sliding window timestamps
+    double lq = 1.0;                    // our observed LQ_ij in [0,1]
+    double nlq = 1.0;                   // neighbor's reported LQ_ji in [0,1]
+    double cost = 1.0;                  // 1/(lq*nlq), clamped
+    bool   neighborIsHead = false;      // set from HELLO
+    double neighborGlobalQos = 0.0;     // read from HELLO
 };
 
 inline bool

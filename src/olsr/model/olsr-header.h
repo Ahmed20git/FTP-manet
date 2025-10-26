@@ -435,6 +435,14 @@ class MessageHeader : public Header
          * @returns the number of bytes read.
          */
         uint32_t Deserialize(Buffer::Iterator start, uint32_t messageSize);
+
+        // existing...
+        // QoS-OLSR 2.0 TLV
+        bool hasQosTlvs = false;
+        uint8_t isHead = 0;       // 0/1
+        float   globalQos = 0.0f; // 0..200 (paper scales to ~[0..200])
+        float   lqToOrigin = 1.0f; // neighbor's LQ_ji (what they see toward us)
+        // Serialize/Deserialize: append after link messages with a TLV type = 0xF0
     };
 
     /**
