@@ -433,23 +433,6 @@ class RoutingProtocol : public Ipv4RoutingProtocol
      */
     void HnaTimerExpire();
 
-    void RecomputeGlobalQos();
-
-    void HeadTimerExpire();
-    
-    double RelativeQosTo(const LinkTuple& lt) const;
-
-      // === QoS-OLSR 2.0: new config members ===
-    uint32_t m_lqWindow;              // sliding window (in HELLO intervals) for LQ
-    uint32_t m_qosChangeThresholdPct; // % improvement required to switch cluster head
-    Time     m_headTimerPeriod;       // CH reselection period
-    bool     m_useDijkstra;           // enable Dijkstra with 1/(lq*nlq) link costs
-    Timer    m_headTimer;             // periodic CH reselection timer
-    double m_globalQos = 0.0;       // smoothed global QoS value
-    double m_rawGlobalLcAvg = 0.0;  // average link cost before smoothing
-    bool m_isClusterHead = false;   // true if this node is a cluster head
-    Ipv4Address m_selectedHead;     // currently selected cluster head (self or neighbor)
-
     /**
      * @brief Removes tuple if expired. Else timer is rescheduled to expire at tuple.expirationTime.
      *

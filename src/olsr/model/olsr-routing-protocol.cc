@@ -225,28 +225,7 @@ RoutingProtocol::GetTypeId()
                                           Willingness::HIGH,
                                           "high",
                                           Willingness::ALWAYS,
-                                          "always"))      
-            .AddAttribute("LqWindow",
-              "Sliding window (in HELLO intervals) for LQ computation.",
-              UintegerValue(10),  // 10 * HelloInterval
-              MakeUintegerAccessor(&RoutingProtocol::m_lqWindow),
-              MakeUintegerChecker<uint32_t>(3, 100))
-            .AddAttribute("QosChangeThresholdPct",
-                        "Relative QoS improvement required to switch cluster head (e.g. 10%).",
-                        UintegerValue(10),
-                        MakeUintegerAccessor(&RoutingProtocol::m_qosChangeThresholdPct),
-                        MakeUintegerChecker<uint32_t>(0, 100))
-            .AddAttribute("HeadReselectionPeriod",
-                        "Seconds between periodic CH reselection.",
-                        TimeValue(Seconds(2.0)),
-                        MakeTimeAccessor(&RoutingProtocol::m_headTimerPeriod),
-                        MakeTimeChecker())
-            .AddAttribute("UseDijkstra",
-                        "Use Dijkstra with 1/(lq*nlq) costs for route computation.",
-                        BooleanValue(true),
-                        MakeBooleanAccessor(&RoutingProtocol::m_useDijkstra),
-                        MakeBooleanChecker())
-
+                                          "always"))
             .AddTraceSource("Rx",
                             "Receive OLSR packet.",
                             MakeTraceSourceAccessor(&RoutingProtocol::m_rxPacketTrace),
@@ -383,9 +362,6 @@ RoutingProtocol::PrintRoutingTable(Ptr<OutputStreamWrapper> stream, Time::Unit u
 void
 RoutingProtocol::DoInitialize()
 {
-    m_headTimer.SetFunction(&RoutingProtocol::HeadTimerExpire, this);
-    m_headTimer.Schedule(m_headTimerPeriod);
-
     if (m_mainAddress == Ipv4Address())
     {
         Ipv4Address loopback("127.0.0.1");
@@ -1002,129 +978,9 @@ RoutingProtocol::MprComputation()
         NS_LOG_DEBUG("Computed MPR set for node " << m_mainAddress << ": " << os.str());
     }
 #endif // NS3_LOG_ENABLE
-// === QoS-OLSR 2.0: extra coverage when we are a Cluster Head ===
-if (m_isClusterHead)
-{
-    Time now = Simulator::Now();
-
-    // Target set to cover: all 2-hop neighbors (and approx 3-hop via topology)
-    std::set<Ipv4Address> targetChs;
-    for (const auto& t : m_state.GetTwoHopNeighbors())
-    {
-        if (t.expirationTime >= now)
-        {
-            targetChs.insert(t.twoHopNeighborAddr);
-        }
-    }
-    // Approximate 3-hop coverage via topology info
-    for (const auto& top : m_state.GetTopologySet())
-    {
-        targetChs.insert(top.destAddr);
-    }
-
-    // Helper: is a target covered if we pick 'oneHop' as MPR?
-    auto covers = [&](Ipv4Address oneHop, Ipv4Address target) -> bool {
-        for (const auto& t : m_state.GetTwoHopNeighbors())
-        {
-            if (t.neighborMainAddr == oneHop && t.twoHopNeighborAddr == target)
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    // Remove already-covered targets by the RFC MPRs
-    std::set<Ipv4Address> uncovered = targetChs;
-    for (const auto& oneHopMpr : mprSet)
-    {
-        for (auto it = uncovered.begin(); it != uncovered.end(); )
-        {
-            if (covers(oneHopMpr, *it)) it = uncovered.erase(it); else ++it;
-        }
-    }
-
-    // Greedy add 1-hop neighbors to cover remaining targets, preferring higher (lq*nlq)
-    while (!uncovered.empty())
-    {
-        Ipv4Address best1hop; size_t bestCover = 0; double bestQual = -1.0;
-
-        for (const auto& n : m_state.GetNeighbors())
-        {
-            if (n.status != NeighborTuple::STATUS_SYM) continue;
-            const Ipv4Address oneHop = n.neighborMainAddr;
-
-            size_t c = 0;
-            for (const auto& t : uncovered) if (covers(oneHop, t)) c++;
-            if (c == 0) continue;
-
-            const LinkTuple* lt = m_state.FindLinkTuple(oneHop);
-            const double qual = lt ? (lt->lq * lt->nlq) : 0.0;
-
-            if (c > bestCover || (c == bestCover && qual > bestQual))
-            {
-                bestCover = c; bestQual = qual; best1hop = oneHop;
-            }
-        }
-
-        if (bestCover == 0) break; // cannot improve coverage
-        mprSet.insert(best1hop);
-
-        for (auto it = uncovered.begin(); it != uncovered.end(); )
-        {
-            if (covers(best1hop, *it)) it = uncovered.erase(it); else ++it;
-        }
-    }
-}
-// === end QoS-OLSR 2.0 block ===
 
     m_state.SetMprSet(mprSet);
 }
-
-// === QoS-OLSR 2.0: Compute Global QoS metric ===
-void
-RoutingProtocol::RecomputeGlobalQos()
-{
-    // Average link "cost" (LC). In paper LC uses RSSI; here we use 1/(lq*nlq).
-    const LinkSet& linkSet = m_state.GetLinks();
-    double sum = 0.0;
-    int cnt = 0;
-    Time now = Simulator::Now();
-
-    for (const auto& lt : linkSet)
-    {
-        if (lt.symTime >= now)
-        {
-            sum += lt.cost;
-            cnt++;
-        }
-    }
-
-    if (cnt == 0)
-    {
-        m_rawGlobalLcAvg = 1e3;
-    }
-    else
-    {
-        m_rawGlobalLcAvg = sum / cnt;
-    }
-
-    // Paper smooths using atan: GlobalQoS_i = 100 * (2 - atan(avgLC - 4))
-    const double val = 100.0 * (2.0 - std::atan(m_rawGlobalLcAvg - 4.0));
-
-    // EWMA smoothing to reduce fluctuations
-    static const double alpha = 0.6;
-    m_globalQos = alpha * m_globalQos + (1.0 - alpha) * val;
-}
-
-double RoutingProtocol::RelativeQosTo(const LinkTuple& lt) const {
-  // RelativeQoS_ij = GlobalQoS_i * (MaxLC / LC_ij)  (Equation 4)
-  // Set MaxLC as a cap; with our cost definition, cap at e.g. 100.
-  const double maxLC = 100.0;
-  const double LCij = std::max(1e-3, lt.cost);
-  return m_globalQos * (maxLC / LCij);
-}
-
 
 Ipv4Address
 RoutingProtocol::GetMainAddress(Ipv4Address iface_addr) const
@@ -1146,7 +1002,7 @@ RoutingProtocol::RoutingTableComputation()
 {
     NS_LOG_DEBUG(Simulator::Now().As(Time::S)
                  << " : Node " << m_mainAddress << ": RoutingTableComputation begin...");
-    if(!m_useDijkstra){
+
     // 1. All the entries from the routing table are removed.
     Clear();
 
@@ -1446,120 +1302,6 @@ RoutingProtocol::RoutingTableComputation()
 
     NS_LOG_DEBUG("Node " << m_mainAddress << ": RoutingTableComputation end.");
     m_routingTableChanged(GetSize());
-    }
-    else
-    {
-        // ====== Dijkstra least-cost paths with cost = 1/(lq * nlq) ======
-        // 1. Clear current dynamic routes
-        Clear();
-
-        // 2. Build node set (self + nodes we know from links/topology)
-        std::set<Ipv4Address> nodes;
-        nodes.insert(m_mainAddress);
-        Time now = Simulator::Now();
-
-        const LinkSet& linkSet = m_state.GetLinks();
-        for (const auto& lt : linkSet)
-        {
-            if (lt.symTime >= now)
-            {
-                nodes.insert(GetMainAddress(lt.neighborIfaceAddr));
-                nodes.insert(GetMainAddress(lt.localIfaceAddr));
-            }
-        }
-        for (const auto& t : m_state.GetTopologySet())
-        {
-            nodes.insert(t.destAddr);
-            nodes.insert(t.lastAddr);
-        }
-
-        struct NodeInfo
-        {
-            Ipv4Address addr;
-            double dist = std::numeric_limits<double>::infinity();
-            Ipv4Address prev;    // predecessor in shortest path tree
-            Ipv4Address prevHop; // immediate next hop from self
-            bool visited = false;
-        };
-
-        std::map<Ipv4Address, NodeInfo> info;
-        for (auto a : nodes) { info[a].addr = a; }
-        info[m_mainAddress].dist = 0.0;
-
-        auto linkCost = [&](Ipv4Address u, Ipv4Address v) -> double {
-            // Find a symmetric link tuple representing u<->v; use cost = 1/(lq*nlq)
-            // We’ll prefer the tuple whose neighborIface is 'v'
-            const LinkTuple* best = nullptr;
-            for (const auto& lt : linkSet)
-            {
-                if (lt.symTime < now) continue;
-                Ipv4Address nMain = GetMainAddress(lt.neighborIfaceAddr);
-                Ipv4Address lMain = GetMainAddress(lt.localIfaceAddr);
-                if ((lMain == u && nMain == v) || (lMain == v && nMain == u))
-                {
-                    // pick the tuple where neighbor==v if possible
-                    if (!best || nMain == v) best = &lt;
-                }
-            }
-            if (!best) return std::numeric_limits<double>::infinity();
-            return std::min(1e6, best->cost); // cost already computed from lq*nlq
-        };
-
-        // 3. Dijkstra
-        for (;;)
-        {
-            // pick unvisited node with minimum dist
-            Ipv4Address u; double best = 1e300; bool found = false;
-            for (const auto& kv : info)
-            {
-                if (!kv.second.visited && kv.second.dist < best)
-                {
-                    best = kv.second.dist; u = kv.first; found = true;
-                }
-            }
-            if (!found) break;
-            info[u].visited = true;
-
-            // relax all neighbors reachable via symmetric links
-            for (auto v : nodes)
-            {
-                if (v == u) continue;
-                double w = linkCost(u, v);
-                if (!std::isfinite(w)) continue;
-                if (info[u].dist + w < info[v].dist)
-                {
-                    info[v].dist = info[u].dist + w;
-                    info[v].prev = u;
-                    info[v].prevHop = (u == m_mainAddress) ? v : info[u].prevHop;
-                }
-            }
-        }
-
-        // 4. Install routes into the ns-3 OLSR table
-        //    Use the AddEntry(dest, next, interfaceAddress, distance) helper you already have.
-        for (const auto& kv : info)
-        {
-            const auto& n = kv.second;
-            if (n.addr == m_mainAddress) continue;
-            if (!std::isfinite(n.dist)) continue;
-            if (n.prevHop == Ipv4Address()) continue;
-
-            // Choose the local interface address we use to talk to the next hop.
-            // We can reuse the overload that takes a local interface address.
-            AddEntry(n.addr, n.prevHop, /*interfaceAddress*/ m_mainAddress, /*distance*/ 1);
-        }
-
-        // ====== end Dijkstra; fall through to your existing HNA code (step 5) ======
-    }
-
-    // ====== Keep your existing HNA / association section (step 5) BELOW this line ======
-    // (From: const AssociationSet& associationSet = m_state.GetAssociationSet(); ... )
-    // Do not change this — it will use whatever routes you just populated above.
-
-    // ... [your existing HNA code here, unchanged] ...
-
-    NS_LOG_DEBUG("Node " << m_mainAddress << ": RoutingTableComputation end.");
-    m_routingTableChanged(GetSize());
 }
 
 void
@@ -1572,22 +1314,6 @@ RoutingProtocol::ProcessHello(const olsr::MessageHeader& msg,
     const olsr::MessageHeader::Hello& hello = msg.GetHello();
 
     LinkSensing(msg, hello, receiverIface, senderIface);
-    RecomputeGlobalQos();
-
-// === QoS-OLSR 2.0: apply QoS TLVs from neighbor's HELLO ===
-    if (hello.hasQosTlvs)
-    {
-        LinkTuple* lt = m_state.FindLinkTuple(senderIface);
-        if (lt != nullptr)
-        {
-            lt->neighborIsHead = (hello.isHead != 0);
-            lt->neighborGlobalQos = hello.globalQos;
-            lt->nlq = std::min(1.0, std::max(0.0, static_cast<double>(hello.lqToOrigin)));
-            const double denom = std::max(1e-3, lt->lq * lt->nlq);
-            lt->cost = 1.0 / denom;
-        }
-    }
-    // === end QoS-OLSR 2.0 additions ===
 
 #ifdef NS3_LOG_ENABLE
     {
@@ -2001,17 +1727,6 @@ RoutingProtocol::SendHello()
     hello.SetHTime(m_helloInterval);
     hello.willingness = m_willingness;
 
-    hello.hasQosTlvs = true;
-    hello.isHead = m_isClusterHead ? 1 : 0;
-    hello.globalQos = static_cast<float>(m_globalQos); // computed in §3
-    // lqToOrigin is what neighbors should use as their nlq. For our HELLO,
-    // we publish LQ_j i per neighbor in per-neighbor section. Simpler: publish a single
-    // LQ to all neighbors based on the LinkTuple to receiver. If multiple receivers,
-    // you can set 1.0 here, and fill per-neighbor in LinkMessage extension; to keep this
-    // concise, set a scalar and let receivers overwrite via their own LQ calculation.
-    hello.lqToOrigin = 1.0f; // Receivers overwrite nlq from our HELLO seen on their link.
-
-
     std::vector<olsr::MessageHeader::Hello::LinkMessage>& linkMessages = hello.linkMessages;
 
     const LinkSet& links = m_state.GetLinks();
@@ -2382,26 +2097,6 @@ RoutingProtocol::LinkSensing(const olsr::MessageHeader& msg,
         NS_LOG_DEBUG("Link tuple updated: " << int(updated));
     }
     link_tuple->time = std::max(link_tuple->time, link_tuple->asymTime);
-
-    // 1) push receive time, drop old entries outside window
-    link_tuple->helloRxTimestamps.push_back(Simulator::Now());
-    const Time win = m_helloInterval * m_lqWindow;   // OK: Time * uint32_t
-    while (!link_tuple->helloRxTimestamps.empty() &&
-        (Simulator::Now() - link_tuple->helloRxTimestamps.front()) > win) {
-    link_tuple->helloRxTimestamps.pop_front();
-    }
-
-    // 2) expected hellos in window: win / helloInterval
-    const double expected = std::max(1.0, win.GetSeconds() / m_helloInterval.GetSeconds());
-    const double received = std::min<double>(link_tuple->helloRxTimestamps.size(), expected);
-
-    // 3) LQ_ij = received / expected  (clamp [0,1])
-    link_tuple->lq = std::min(1.0, std::max(0.0, received / expected));
-
-    // nlq (neighbor->us) and CH/QoS flags are carried in modified HELLO (next section)
-    // once set, derive cost:
-    const double denom = std::max(1e-3, link_tuple->lq * link_tuple->nlq);
-    link_tuple->cost = 1.0 / denom;
 
     if (updated)
     {
@@ -2903,7 +2598,6 @@ RoutingProtocol::GetMessageSequenceNumber()
 void
 RoutingProtocol::HelloTimerExpire()
 {
-    RecomputeGlobalQos();
     SendHello();
     m_helloTimer.Schedule(m_helloInterval);
 }
@@ -2921,57 +2615,6 @@ RoutingProtocol::TcTimerExpire()
     }
     m_tcTimer.Schedule(m_tcInterval);
 }
-void RoutingProtocol::HeadTimerExpire() {
-  // Choose neighbor with max RelativeQoS (including self as candidate)
-  RecomputeGlobalQos();
-
-  const double myRel = m_globalQos * 1.0; // self baseline
-  double bestScore = myRel;
-  Ipv4Address best = m_mainAddress;
-
-  Time now = Simulator::Now();
-  for (const auto& lt : m_state.GetLinks()) {
-    if (lt.symTime < now) continue;
-    double score = RelativeQosTo(lt);
-    if (score > bestScore) { bestScore = score; best = GetMainAddress(lt.neighborIfaceAddr); }
-  }
-
-  const bool hadHead = (m_selectedHead != Ipv4Address());
-  const bool improved =
-    (best != m_selectedHead) &&
-    ((bestScore + 1e-9) > (1.0 + m_qosChangeThresholdPct / 100.0) * (best == m_mainAddress ? myRel : bestScore));
-
-  // Switch only if > threshold better; else keep current
-  if (!hadHead || improved) {
-    m_selectedHead = best;
-    m_isClusterHead = (best == m_mainAddress);
-  }
-
-  // Disconnection recovery: if current head not in symmetric neighbors, join any neighbor that is a head
-  bool headOk = false;
-  if (m_selectedHead != m_mainAddress) {
-    const LinkTuple* ht = m_state.FindLinkTuple(m_selectedHead);
-    headOk = (ht && ht->symTime >= now);
-  }
-  if (!headOk) {
-    // find any symmetric neighbor advertising isHead
-    Ipv4Address fallback;
-    for (const auto& lt : m_state.GetLinks()) {
-      if (lt.symTime >= now && lt.neighborIsHead) { fallback = GetMainAddress(lt.neighborIfaceAddr); break; }
-    }
-    if (fallback != Ipv4Address()) {
-      m_selectedHead = fallback;
-      m_isClusterHead = false;
-    } else {
-      // be self head if nothing else
-      m_selectedHead = m_mainAddress;
-      m_isClusterHead = true;
-    }
-  }
-
-  m_headTimer.Schedule(m_headTimerPeriod);
-}
-
 
 void
 RoutingProtocol::MidTimerExpire()
